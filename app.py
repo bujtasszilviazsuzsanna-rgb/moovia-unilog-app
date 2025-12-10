@@ -36,7 +36,8 @@ if pdfplumber is None:
 
 # ---- Regexek ----
 ORDER_ID_RE = re.compile(r"Order\s+picking:\s*([^\n|]+)", re.IGNORECASE)
-ITEM_RE = re.compile(r"\b[vV](\d{5})\b")
+# JAVÍTVA: kis/nagy v és nem kell szóhatár
+ITEM_RE = re.compile(r"[vV]\s*(\d{5})")
 PCS_INLINE_RE = re.compile(r"=\s*(\d+)\s*pcs", re.IGNORECASE)
 PCS_ALONE_RE = re.compile(r"\b(\d+)\s*pcs\b", re.IGNORECASE)
 
@@ -56,7 +57,7 @@ def safe_name(raw: str) -> str:
 
 
 def extract_order_id(text: str, fallback_name: str) -> str:
-    """Order picking: utáni rész → fájlnév-rész"""
+    """Order picking: utáni rész → fájlnév-rész."""
     m = ORDER_ID_RE.search(text)
     if m:
         return safe_name(m.group(1))
@@ -84,6 +85,7 @@ def parse_items(text: str) -> List[Tuple[str, int]]:
             qty = qty_inline
 
             if qty is None:
+                # nézzünk előre max 3 sort
                 for la_i in range(1, 4):
                     if i + la_i >= len(lines):
                         break
