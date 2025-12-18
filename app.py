@@ -1,7 +1,7 @@
 import io
 import re
 import zipfile
-from typing import List, Tuple, Dict
+from typing import List, Tuple, Dict, Optional
 
 import pandas as pd
 import streamlit as st
@@ -12,38 +12,39 @@ except ImportError:
     pdfplumber = None
 
 
-# ---- Oldal beállítások ----
 st.set_page_config(
-    page_title="Moovia PDF → Unilog Excel",
+    page_title="Moovia PDF -> Unilog Excel",
     page_icon="📦",
-    layout="centered"
+    layout="centered",
 )
 
-st.title("Moovia PDF → Unilog Excel")
-st.caption("Order picking PDF-ek automatikus feldolgozása → Cikkszám + Mennyiség → letölthető Excel.")
+st.title("Moovia PDF -> Unilog Excel")
+st.caption("Order picking PDF-ek feldolgozasa -> Cikkszam + Mennyiseg -> letoltheto Excel.")
 
 
-# Ha nincs pdfplumber → hibát ír ki
 if pdfplumber is None:
     st.error(
-        "A pdfplumber csomag nincs telepítve a szerveren.\n\n"
-        "A Streamlit Cloud automatikusan telepíti a requirements.txt alapján.\n"
-        "Ha helyi gépen futtatod, telepítsd így:\n\n"
-        "pip install pdfplumber"
+        "A pdfplumber csomag nincs telepitve.\n\n"
+        "Streamlit Cloudon a requirements.txt alapjan telepul.\n"
+        "Helyben: pip install pdfplumber"
     )
     st.stop()
 
 
-# ---- Regexek ----
+# --- Regexek ---
 ORDER_ID_RE = re.compile(r"Order\s+picking:\s*([^\n|]+)", re.IGNORECASE)
-# JAVÍTVA: kis/nagy v és nem kell szóhatár
-ITEM_RE = re.compile(r"[vV]\s*(\d{5})")
-PCS_INLINE_RE = re.compile(r"=\s*(\d+)\s*pcs", re.IGNORECASE)
-PCS_ALONE_RE = re.compile(r"\b(\d+)\s*pcs\b", re.IGNORECASE)
+
+# Moovia táblázat sora jellemzően: "1 V90003" vagy "7 v90092"
+ITEM_START_RE = re.compile(r"^\s*(\d+)\s+([vV])\D*(\d{5})\b")
+
+# "4 pcs" (szóközzel vagy sortöréssel jöhet össze a pdfplumberben)
+PCS_RE = re.compile(r"\b(\d+)\s*pcs\b", re.IGNORECASE)
+
+# Olyan esetekhez, amikor a pdf így tör: "= 4" majd következő sorban "pcs"
+EQ_NUM_RE = re.compile(r"=\s*(\d+)\b")
 
 
 def pdf_to_text(file_bytes: bytes) -> str:
-    """PDF → összefűzött szöveg (összes oldal tartalma)."""
     parts = []
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
         for page in pdf.pages:
@@ -57,75 +58,99 @@ def safe_name(raw: str) -> str:
 
 
 def extract_order_id(text: str, fallback_name: str) -> str:
-    """Order picking: utáni rész → fájlnév-rész."""
     m = ORDER_ID_RE.search(text)
     if m:
         return safe_name(m.group(1))
-
-    base = fallback_name.rsplit("/", 1)[-1]
-    base = base.rsplit(".", 1)[0]
+    base = fallback_name.rsplit("/", 1)[-1].rsplit(".", 1)[0]
     return safe_name(base)
 
 
+def first_qty_in_chunk(lines: List[str]) -> Optional[int]:
+    """
+    Egy tételhez tartozó sorblokkban megkeresi az első értelmes mennyiséget.
+    Prioritás:
+      1) első "X pcs"
+      2) ha nincs, akkor "= X" + később "pcs" (szétszedett sor)
+    """
+    # 1) normál "X pcs"
+    for ln in lines:
+        m = PCS_RE.search(ln)
+        if m:
+            return int(m.group(1))
+
+    # 2) szétszedett: "= X" + későbbi sorban "pcs"
+    candidate = None
+    saw_pcs_word = False
+    for ln in lines:
+        if re.search(r"\bpcs\b", ln, re.IGNORECASE):
+            saw_pcs_word = True
+        m = EQ_NUM_RE.search(ln)
+        if m and candidate is None:
+            candidate = int(m.group(1))
+    if candidate is not None and saw_pcs_word:
+        return candidate
+
+    return None
+
+
 def parse_items(text: str) -> List[Tuple[str, int]]:
-    """Cikkszám + mennyiség kinyerése."""
-    lines = text.splitlines()
+    """
+    Moovia 'Detailed Items list' táblázatokhoz:
+    - Új tétel, ha a sor elején: IDX + (V/v) + 5 szám
+    - A mennyiséget a tételhez tartozó sorblokkból szedi ki (következő tételig)
+    """
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     items: List[Tuple[str, int]] = []
 
-    for i, line in enumerate(lines):
-        matches = list(ITEM_RE.finditer(line))
-        if not matches:
-            continue
+    current_code: Optional[str] = None
+    buffer_lines: List[str] = []
 
-        inline = PCS_INLINE_RE.search(line)
-        qty_inline = int(inline.group(1)) if inline else None
+    def flush_current():
+        nonlocal current_code, buffer_lines, items
+        if current_code is None:
+            return
+        qty = first_qty_in_chunk(buffer_lines)
+        if qty is not None:
+            items.append((current_code, qty))
+        current_code = None
+        buffer_lines = []
 
-        for m in matches:
-            code = "V" + m.group(1)
-            qty = qty_inline
+    for ln in lines:
+        m = ITEM_START_RE.match(ln)
+        if m:
+            # új tétel kezdődik -> előzőt lezárjuk
+            flush_current()
+            code_num = m.group(3)
+            current_code = "V" + code_num
+            buffer_lines = [ln]
+        else:
+            if current_code is not None:
+                buffer_lines.append(ln)
 
-            if qty is None:
-                # nézzünk előre max 3 sort
-                for la_i in range(1, 4):
-                    if i + la_i >= len(lines):
-                        break
-                    la = lines[i + la_i]
-                    if ITEM_RE.search(la):
-                        break
-                    m2 = PCS_INLINE_RE.search(la) or PCS_ALONE_RE.search(la)
-                    if m2:
-                        qty = int(m2.group(1))
-                        break
-
-            if qty is not None:
-                items.append((code, qty))
-
+    flush_current()
     return items
 
 
 def items_to_dataframe(items: List[Tuple[str, int]]) -> pd.DataFrame:
-    """Duplikált cikkszámok összevonása."""
     if not items:
-        return pd.DataFrame(columns=["Cikkszám", "Mennyiség"])
-    df = pd.DataFrame(items, columns=["Cikkszám", "Mennyiség"])
-    df = df.groupby("Cikkszám", as_index=False)["Mennyiség"].sum()
-    df = df.sort_values("Cikkszám").reset_index(drop=True)
+        return pd.DataFrame(columns=["Cikkszam", "Mennyiseg"])
+    df = pd.DataFrame(items, columns=["Cikkszam", "Mennyiseg"])
+    df = df.groupby("Cikkszam", as_index=False)["Mennyiseg"].sum()
+    df = df.sort_values("Cikkszam").reset_index(drop=True)
     return df
 
 
-# ---- Fájlfeltöltés UI ----
-
 uploaded_files = st.file_uploader(
-    "PDF-ek feltöltése (több is jelölhető egyszerre)",
+    "PDF-ek feltoltese (tobb is kijelolheto egyszerre)",
     type=["pdf"],
     accept_multiple_files=True,
 )
 
 if not uploaded_files:
-    st.info("Válaszd ki a Moovia 'Order picking' PDF-eket.")
+    st.info("Valaszd ki a Moovia 'Order picking' PDF-eket.")
 else:
     outputs: Dict[str, bytes] = {}
-    st.write(f"Feldolgozásra kijelölt fájlok száma: {len(uploaded_files)}")
+    st.write(f"Feldolgozasra kijelolt fajlok szama: {len(uploaded_files)}")
     st.divider()
 
     for file in uploaded_files:
@@ -136,7 +161,7 @@ else:
         items = parse_items(text)
         df = items_to_dataframe(items)
 
-        st.subheader(f"Fájl: {order_id}")
+        st.subheader(f"Fajl: {order_id}")
         st.dataframe(df, use_container_width=True)
 
         xbuf = io.BytesIO()
@@ -148,7 +173,7 @@ else:
         outputs[xlsx_name] = xbuf.getvalue()
 
         st.download_button(
-            label=f"Letöltés: {xlsx_name}",
+            label=f"Letoltes: {xlsx_name}",
             data=outputs[xlsx_name],
             file_name=xlsx_name,
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -163,25 +188,19 @@ else:
         zip_buf.seek(0)
 
         st.download_button(
-            label="Összes Excel ZIP-ben",
+            label="Osszes Excel ZIP-ben",
             data=zip_buf.getvalue(),
             file_name="Moovia_unilog_excels.zip",
             mime="application/zip",
         )
 
-
-# ---- Oldalsáv ----
-st.sidebar.header("Segítség")
+st.sidebar.header("Segitseg")
 st.sidebar.markdown(
     """
-Használat:
-1. Töltsd fel a Moovia 'Order picking' PDF-eket.
-2. A rendszer kinyeri a cikkszámokat és a pcs mennyiséget.
-3. Minden PDF-ből külön Excel készül.
-4. Az összes letölthető egy ZIP-ben is.
-
-Streamlit Cloud:
-- kollégák bármilyen böngészőből használhatják
-- semmit nem kell telepíteni
+Hasznalat:
+1. PDF-ek feltoltese
+2. Cikkszam: Vxxxxx (kis v is jo)
+3. Mennyiseg: X pcs (akkor is, ha sortores van)
+4. Letoltes Excelben vagy ZIP-ben
 """
 )
