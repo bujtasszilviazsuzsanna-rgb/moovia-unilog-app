@@ -1,7 +1,7 @@
 import io
 import re
 import zipfile
-from typing import List, Tuple, Dict
+from typing import List, Tuple, Dict, Optional
 
 import pandas as pd
 import streamlit as st
@@ -14,36 +14,39 @@ except ImportError:
 
 # ---- Oldal beállítások ----
 st.set_page_config(
-    page_title="Moovia PDF → Unilog Excel",
+    page_title="Moovia PDF -> Unilog Excel",
     page_icon="📦",
     layout="centered"
 )
 
-st.title("Moovia PDF → Unilog Excel")
-st.caption("Order picking PDF-ek automatikus feldolgozása → Cikkszám + Mennyiség → letölthető Excel.")
+st.title("Moovia PDF -> Unilog Excel")
+st.caption("Order picking PDF-ek feldolgozasa -> Cikkszam + Mennyiseg -> letoltheto Excel.")
 
 
-# Ha nincs pdfplumber → hibát ír ki
 if pdfplumber is None:
     st.error(
-        "A pdfplumber csomag nincs telepítve a szerveren.\n\n"
-        "A Streamlit Cloud automatikusan telepíti a requirements.txt alapján.\n"
-        "Ha helyi gépen futtatod, telepítsd így:\n\n"
-        "pip install pdfplumber"
+        "A pdfplumber csomag nincs telepitve a szerveren.\n\n"
+        "A Streamlit Cloud automatikusan telepiti a requirements.txt alapjan.\n"
+        "Ha helyi gepen futtatod: pip install pdfplumber"
     )
     st.stop()
 
 
 # ---- Regexek ----
 ORDER_ID_RE = re.compile(r"Order\s+picking:\s*([^\n|]+)", re.IGNORECASE)
-# JAVÍTVA: kis/nagy v és nem kell szóhatár
-ITEM_RE = re.compile(r"[vV]\s*(\d{5})")
-PCS_INLINE_RE = re.compile(r"=\s*(\d+)\s*pcs", re.IGNORECASE)
-PCS_ALONE_RE = re.compile(r"\b(\d+)\s*pcs\b", re.IGNORECASE)
+
+# Tétel kezdete Moovia táblázatban tipikusan: "1 V90301" vagy "2 v90046" (de lehet más betű is)
+# - sor elején IDX
+# - utána Stock ID (betű + 5 szám) -> a betű lehet bármi, a PDF néha furán tördel, ezért \D* megengedett
+ITEM_START_RE = re.compile(r"^\s*(\d+)\s+([A-Za-z])\D*(\d{5})(?!\d)")
+
+# Mennyiség minták
+PCS_RE = re.compile(r"\b(\d+)\s*pcs\b", re.IGNORECASE)   # pl. "8 pcs" vagy "8pcs"
+EQ_NUM_RE = re.compile(r"=\s*(\d+)\b")                   # pl. "= 8" (ha a 'pcs' külön sorban van)
 
 
 def pdf_to_text(file_bytes: bytes) -> str:
-    """PDF → összefűzött szöveg (összes oldal tartalma)."""
+    """PDF -> összefűzött szöveg (összes oldal)."""
     parts = []
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
         for page in pdf.pages:
@@ -57,54 +60,92 @@ def safe_name(raw: str) -> str:
 
 
 def extract_order_id(text: str, fallback_name: str) -> str:
-    """Order picking: utáni rész → fájlnév-rész."""
+    """Order picking: utáni rész -> fájlnév-rész."""
     m = ORDER_ID_RE.search(text)
     if m:
         return safe_name(m.group(1))
-
     base = fallback_name.rsplit("/", 1)[-1]
     base = base.rsplit(".", 1)[0]
     return safe_name(base)
 
 
+def normalize_stock_id_to_unilog(num5: str) -> str:
+    """
+    Egységesítés Uniloghoz:
+    - mindegy milyen előtag volt (V/v/egyéb), csak az 5 számjegyet vesszük
+    - Excelben: VVV + 5 szám (pl. VVV90006)
+    """
+    return f"VVV{num5}"
+
+
+def first_qty_in_chunk(lines: List[str]) -> Optional[int]:
+    """
+    Egy tételhez tartozó sorblokkban megkeresi a mennyiséget.
+    1) első "X pcs"
+    2) ha nincs: "= X" + valahol később "pcs" szó (szétszedett tördelés)
+    """
+    # 1) normál "X pcs"
+    for ln in lines:
+        m = PCS_RE.search(ln)
+        if m:
+            return int(m.group(1))
+
+    # 2) szétszedett: "= X" és a blokkban előfordul 'pcs'
+    candidate = None
+    saw_pcs_word = False
+    for ln in lines:
+        if re.search(r"\bpcs\b", ln, re.IGNORECASE):
+            saw_pcs_word = True
+        m = EQ_NUM_RE.search(ln)
+        if m and candidate is None:
+            candidate = int(m.group(1))
+
+    if candidate is not None and saw_pcs_word:
+        return candidate
+
+    return None
+
+
 def parse_items(text: str) -> List[Tuple[str, int]]:
-    """Cikkszám + mennyiség kinyerése."""
-    lines = text.splitlines()
+    """
+    Moovia táblázatos PDF-ekhez stabilabb logika:
+    - Új tétel, ha a sor elején: IDX + (betű) + 5 szám
+    - A mennyiséget a tételhez tartozó sorblokkból vesszük (következő tételig)
+    """
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     items: List[Tuple[str, int]] = []
 
-    for i, line in enumerate(lines):
-        matches = list(ITEM_RE.finditer(line))
-        if not matches:
-            continue
+    current_code: Optional[str] = None
+    buffer_lines: List[str] = []
 
-        inline = PCS_INLINE_RE.search(line)
-        qty_inline = int(inline.group(1)) if inline else None
+    def flush_current():
+        nonlocal current_code, buffer_lines, items
+        if current_code is None:
+            return
+        qty = first_qty_in_chunk(buffer_lines)
+        if qty is not None:
+            items.append((current_code, qty))
+        current_code = None
+        buffer_lines = []
 
-        for m in matches:
-            code = "V" + m.group(1)
-            qty = qty_inline
+    for ln in lines:
+        m = ITEM_START_RE.match(ln)
+        if m:
+            # előző tétel lezárása
+            flush_current()
 
-            if qty is None:
-                # nézzünk előre max 3 sort
-                for la_i in range(1, 4):
-                    if i + la_i >= len(lines):
-                        break
-                    la = lines[i + la_i]
-                    if ITEM_RE.search(la):
-                        break
-                    m2 = PCS_INLINE_RE.search(la) or PCS_ALONE_RE.search(la)
-                    if m2:
-                        qty = int(m2.group(1))
-                        break
+            num5 = m.group(3)  # az 5 számjegy
+            current_code = normalize_stock_id_to_unilog(num5)
+            buffer_lines = [ln]
+        else:
+            if current_code is not None:
+                buffer_lines.append(ln)
 
-            if qty is not None:
-                items.append((code, qty))
-
+    flush_current()
     return items
 
 
 def items_to_dataframe(items: List[Tuple[str, int]]) -> pd.DataFrame:
-    """Duplikált cikkszámok összevonása."""
     if not items:
         return pd.DataFrame(columns=["Cikkszám", "Mennyiség"])
     df = pd.DataFrame(items, columns=["Cikkszám", "Mennyiség"])
@@ -114,7 +155,6 @@ def items_to_dataframe(items: List[Tuple[str, int]]) -> pd.DataFrame:
 
 
 # ---- Fájlfeltöltés UI ----
-
 uploaded_files = st.file_uploader(
     "PDF-ek feltöltése (több is jelölhető egyszerre)",
     type=["pdf"],
@@ -174,14 +214,12 @@ else:
 st.sidebar.header("Segítség")
 st.sidebar.markdown(
     """
-Használat:
-1. Töltsd fel a Moovia 'Order picking' PDF-eket.
-2. A rendszer kinyeri a cikkszámokat és a pcs mennyiséget.
-3. Minden PDF-ből külön Excel készül.
-4. Az összes letölthető egy ZIP-ben is.
+Mit csinál az app?
+- A PDF táblázatban megkeresi a Stock ID-kat akkor is, ha az előtag nem egységes (V/v/egyéb betű).
+- Az Excelbe viszont egységesen kerül be: VVV + 5 szám (pl. VVV90006).
+- A mennyiséget a tétel-blokkból keresi, ezért a sortörések kevésbé zavarják.
 
-Streamlit Cloud:
-- kollégák bármilyen böngészőből használhatják
-- semmit nem kell telepíteni
+Ha mégis kimarad valami:
+- általában a PDF tördelése eltér, és akkor finomítunk a mintán.
 """
 )
